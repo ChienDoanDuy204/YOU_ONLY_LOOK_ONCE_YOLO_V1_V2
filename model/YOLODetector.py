@@ -97,6 +97,16 @@ class YOLOv2(nn.Module):
             stride=1,
             padding=0,
         )
+        # Khởi tạo trọng số các lớp convolutional bằng HeInit
+        for layer in [self.layer_conv1, self.layer_conv2, self.layer_conv3]:
+            nn.init.kaiming_normal_(
+                layer.weight,
+                mode = 'fan_in',
+                nonlinearity='relu'
+            )
+            nn.init.zeros_(
+                layer.bias
+            )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Run forward pass through DarkNet backbone and detection convolutional head."""
@@ -113,12 +123,12 @@ class YOLOv2(nn.Module):
         ## Convolution layer 2
         feature_maps = self.layer_conv2(feature_maps)
         feature_maps = self.batch_norm3(feature_maps)
+        feature_maps = F.dropout(feature_maps, p=0.4, training=self.training)
         feature_maps = F.relu(feature_maps, inplace=True)
 
         ## Convoltuion layer 3
         feature_maps = self.layer_conv3(feature_maps)
         feature_maps = self.batch_norm4(feature_maps)
-        feature_maps = F.dropout(feature_maps, p=0.3, training=self.training)
         feature_maps = F.relu(feature_maps, inplace=True)
 
         ## Head prediction
@@ -400,7 +410,7 @@ class YOLOv2(nn.Module):
         )
 
         pred_xy = torch.sigmoid(preds_u[..., :2])
-        pred_wh = torch.exp(preds_u[..., 2:4].clamp(-10.0, 10.0))
+        pred_wh = preds_u[..., 2:4]
         pred_conf = torch.sigmoid(preds_u[..., 4])
         pred_cls = F.softmax(preds_u[..., 5:], dim=-1)
 
@@ -409,7 +419,7 @@ class YOLOv2(nn.Module):
 
         loss_bbx = (
             ((pred_xy - targets_u[..., :2]) ** 2).sum(dim=-1) * obj_f
-            + ((pred_wh - targets_u[..., 2:4]) ** 2).sum(dim=-1) * obj_f
+            + ((pred_wh - torch.log(targets_u[..., 2:4]+1e-6)) ** 2).sum(dim=-1) * obj_f
         ).sum() / batch_size
         conf_sq_err = (pred_conf - obj_f) ** 2
         loss_object = (conf_sq_err * obj_f).sum() / batch_size
@@ -505,7 +515,7 @@ class YOLOv2(nn.Module):
         anchors : torch.Tensor
             Anchor box dimensions tensor of shape (5, 2) on device_obj.
         multi_scale_sizes : list[int]
-            List of multi-scale square resolutions (e.g. [320, ..., 800]) sampled every 10 steps.
+            List of multi-scale square resolutions (e.g. [320, ..., 672]) sampled every 10 steps.
         train_size : int
             Current image size in pixels used for batch resizing.
         global_step : int
@@ -719,7 +729,7 @@ class YOLOv2(nn.Module):
                         }
                         for d in preds_decoded
                     ]
-                    gt_targets = self._convert_gt_to_metric_format(target_scaled, mask_gt_boxes, val_size)
+                    gt_targets = self._convert_gt_to_metric_format(target_scaled, mask_gt_boxes.to(device_obj), val_size)
                     mAP_metric.update(preds_metric, gt_targets)
 
                 pbar.set_postfix(val_loss=f"{loss_sum / step:.4f}")
@@ -843,7 +853,7 @@ class YOLOv2(nn.Module):
                 }
                 for d in preds_decoded
             ]
-            gt_targets = self._convert_gt_to_metric_format(target_scaled, mask_gt_boxes, img_size)
+            gt_targets = self._convert_gt_to_metric_format(target_scaled, mask_gt_boxes.to(device_obj), img_size)
             mAP_metric.update(preds_metric, gt_targets)
 
         raw = mAP_metric.compute()
@@ -916,10 +926,9 @@ class YOLOv2(nn.Module):
         device_obj = torch.device(device)
         device_type = device_obj.type
         use_amp = device_type == "cuda"
-        self.to(device_obj)
+        self.to(device_obj, non_blocking=True)
 
         anchors = self.find_best_anchor_shape(dataset).to(device=device_obj, dtype=torch.float32)
-        collate = partial(collate_fn)
         pin_memory = device_type == "cuda"
         trainLoader = DataLoader(
             dataset,
@@ -927,7 +936,7 @@ class YOLOv2(nn.Module):
             shuffle=True,
             num_workers=2,
             pin_memory=pin_memory,
-            collate_fn=collate,
+            collate_fn=partial(collate_fn, augment=True)
         )
         valLoader = None
         if val_dataset is not None:
@@ -937,7 +946,7 @@ class YOLOv2(nn.Module):
                 shuffle=False,
                 num_workers=2,
                 pin_memory=pin_memory,
-                collate_fn=collate,
+                collate_fn=partial(collate_fn, augment=False)
             )
 
         head_modules = [
@@ -956,7 +965,7 @@ class YOLOv2(nn.Module):
                 *({"params": module.parameters(), "lr": lr, "weight_decay": 0.0005} for module in head_modules),
             ]
         )
-        self.scheduler = torch.optim.lr_scheduler.StepLR(optimizer=self.optimizer, gamma=0.5, step_size=20)
+        self.scheduler = torch.optim.lr_scheduler.StepLR(optimizer=self.optimizer, gamma=0.1, step_size=10)
         self.scaler = GradScaler(device=device_type, enabled=use_amp)
 
         multi_scale_sizes = [320, 352, 384, 416, 448, 480, 512, 544, 576, 608, 640, 672]

@@ -4,6 +4,7 @@ from torchvision.transforms import transforms
 from torch.utils.data import Dataset, DataLoader
 import torch.nn as nn
 import torch
+import albumentations as A
 
 VOC_CLASSES: list[str] = [
     "aeroplane", "bicycle", "bird", "boat", "bottle",
@@ -37,7 +38,7 @@ class VOCdataset(Dataset):
         data_dir: str | None = None,
         image_set: str = "train",
         year: str = "2012",
-        list_transformation: list | None = None,
+        list_transformation: list | None = [],
         class2idx: dict[str, int] | None = None,
     ) -> None:
         self.list_transformation = [transforms.ToTensor()]
@@ -100,7 +101,7 @@ class VOCdataset(Dataset):
         return img, {"boxes": boxes_tensor, "labels": labels_tensor}
 
 
-def collate_fn(batch: list[tuple[torch.Tensor, dict[str, torch.Tensor]]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def collate_fn(batch: list[tuple[torch.Tensor, dict[str, torch.Tensor]]], augment: bool = True) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pad variable-sized images and bounding boxes in a batch to uniform dimensions.
 
     Parameters:
@@ -116,6 +117,40 @@ def collate_fn(batch: list[tuple[torch.Tensor, dict[str, torch.Tensor]]]) -> tup
         - mask_gt_boxes: Boolean tensor of shape (B, M_max) indicating valid ground truth boxes.
     """
     imgs, targets = zip(*batch)
+    batch_size = len(imgs)
+    ### Data augumentation
+    if augment: 
+        transform = A.Compose(
+            transforms=[
+                #A.Rotate(angle_range=(-5,5), p=0.3),
+                A.HorizontalFlip(p=0.5),
+                A.ColorJitter(p = 0.3, brightness_range=(0.8,1.2), contrast_range=(0.8,1.2), saturation_range=(0.8,1.2), hue_range=(-0.1,0.1)),
+                A.Normalize(
+                    mean=(0.485, 0.456, 0.406),
+                    std=(0.229, 0.224, 0.225),
+                    max_pixel_value=1,
+                )
+            ],
+            bbox_params=A.BboxParams(
+                coord_format = 'cxcywh',
+                label_fields = ['labels',]
+            )
+        )
+        imgs_augumented = ()
+        targets_augumented = ()
+        for img, target in zip(imgs, targets):
+            transformed = transform(
+                image = img.permute(1, 2, 0).detach().cpu().numpy(),
+                bboxes = target['boxes'].detach().cpu().tolist(),
+                labels = target['labels'].detach().cpu().tolist()
+            )
+            transformed_img = torch.from_numpy(transformed['image']).permute(2, 0, 1)
+            transformed_bboxes = torch.tensor(transformed['bboxes'])
+            transformed_labels = torch.tensor(transformed['labels'])
+            imgs_augumented += (transformed_img,)
+            targets_augumented += ({"boxes": transformed_bboxes, "labels": transformed_labels},)
+        imgs = imgs_augumented
+        targets = targets_augumented
     h_img_max = max(img.shape[1] for img in imgs)
     w_img_max = max(img.shape[2] for img in imgs)
     num_gt_boxes_max = max(len(tgt["boxes"]) for tgt in targets)
@@ -124,15 +159,15 @@ def collate_fn(batch: list[tuple[torch.Tensor, dict[str, torch.Tensor]]]) -> tup
     target_padded = torch.zeros((len(imgs), num_gt_boxes_max, 5), dtype=torch.float32)
     mask_gt_boxes = torch.zeros((len(imgs), num_gt_boxes_max), dtype=torch.bool)
 
+    # padding cho boxes và labels
     for k, target in enumerate(targets):
         num_gt = len(target["boxes"])
         if num_gt > 0:
             target_padded[k, :num_gt, :4] = target["boxes"]
             target_padded[k, :num_gt, 4] = target["labels"]
             mask_gt_boxes[k, :num_gt] = True
-
+    # padding theo kích thước của ảnh lớn nhất trong batch
     img_padded = torch.zeros((len(imgs), 3, h_img_max, w_img_max), dtype=imgs[0].dtype)
     for k, img in enumerate(imgs):
         img_padded[k, :, :img.shape[1], :img.shape[2]] = img
-
     return img_padded, target_padded, mask_gt_boxes
