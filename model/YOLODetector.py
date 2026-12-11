@@ -1,3 +1,4 @@
+from pathlib import Path
 import torch
 import torch.nn as nn
 import timm
@@ -8,7 +9,7 @@ from src.data.orgainize_data import collate_fn
 from functools import partial
 from tqdm import tqdm
 from torch.amp import GradScaler
-from torchvision.ops import batched_nms
+from torchvision.ops import batched_nms, box_iou
 
 try:
     from torchmetrics.detection.mean_ap import MeanAveragePrecision
@@ -24,14 +25,14 @@ class DarkNet(nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        self.extractor = timm.create_model("resnet18.a3_in1k", pretrained=True)
+        self.extractor = timm.create_model('resnet18.a1_in1k', pretrained=True, features_only = True, out_indices = (3,4))
         # Bỏ lớp AVG_POOLING và FC của ResNet
-        self.extractor.global_pool = nn.Identity()
-        self.extractor.fc = nn.Identity()
+        #self.extractor.global_pool = nn.Identity()
+        #self.extractor.fc = nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.extractor(x)
-        return x
+        high_resolution_features, x = self.extractor(x)
+        return high_resolution_features, x
 
 
 class YOLOv2(nn.Module):
@@ -41,23 +42,25 @@ class YOLOv2(nn.Module):
         super().__init__()
         self.backbone = DarkNet()
         self.num_classes = num_classes
-        self.batch_norm1 = nn.BatchNorm2d(
-            num_features=512,
-            eps=1e-05,
-            momentum=0.1,
-            affine=True,
-            track_running_stats=True,
-        )
         self.layer_conv1 = nn.Conv2d(
             in_channels=512,
             out_channels=1024,
             kernel_size=3,
             stride=1,
             padding=1,
+            bias=True
+        )
+        self.passthrough_layer = nn.Conv2d(
+            in_channels=256,
+            out_channels=1024,
+            kernel_size=3,
+            stride=2,
+            padding=1,
+            bias=True
         )
         self.batch_norm2 = nn.BatchNorm2d(
             num_features=1024,
-            eps=1e-05,
+            eps=1e-03,
             momentum=0.1,
             affine=True,
             track_running_stats=True,
@@ -68,10 +71,11 @@ class YOLOv2(nn.Module):
             kernel_size=3,
             stride=1,
             padding=1,
+            bias=True
         )
         self.batch_norm3 = nn.BatchNorm2d(
             num_features=1024,
-            eps=1e-05,
+            eps=1e-03,
             momentum=0.1,
             affine=True,
             track_running_stats=True,
@@ -82,10 +86,11 @@ class YOLOv2(nn.Module):
             kernel_size=3,
             stride=1,
             padding=1,
+            bias=True
         )
         self.batch_norm4 = nn.BatchNorm2d(
             num_features=1024,
-            eps=1e-05,
+            eps=1e-03,
             momentum=0.1,
             affine=True,
             track_running_stats=True,
@@ -96,72 +101,85 @@ class YOLOv2(nn.Module):
             kernel_size=1,
             stride=1,
             padding=0,
+            bias=True
         )
         # Khởi tạo trọng số các lớp convolutional bằng HeInit
-        for layer in [self.layer_conv1, self.layer_conv2, self.layer_conv3]:
+        for layer in [self.layer_conv1, self.layer_conv2, self.layer_conv3, self.layer_conv4, self.passthrough_layer]:
             nn.init.kaiming_normal_(
                 layer.weight,
-                mode = 'fan_in',
+                mode = 'fan_out',
                 nonlinearity='relu'
             )
-            nn.init.zeros_(
-                layer.bias
-            )
+            nn.init.zeros_(layer.bias)
+        self.cls_loss_fn = nn.CrossEntropyLoss(reduction="sum")
+        self.conf_loss_fn = nn.BCEWithLogitsLoss(reduction="none")
+        self.bbox_loss_fn = nn.SmoothL1Loss(reduction="sum")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Run forward pass through DarkNet backbone and detection convolutional head."""
         ## Convolution layer 0
-        feature_maps = self.backbone(x)
-        feature_maps = self.batch_norm1(feature_maps)
-        feature_maps = F.relu(feature_maps, inplace=True)
+        high_resolution_features, feature_maps = self.backbone(x)
+        high_resolution_featuremaps = self.passthrough_layer(high_resolution_features)
 
         ## Convolution layer 1
-        feature_maps = self.layer_conv1(feature_maps)
-        feature_maps = self.batch_norm2(feature_maps)
-        feature_maps = F.relu(feature_maps, inplace=True)
+        with torch.amp.autocast(device_type='cuda', enabled=False):
+            feature_maps = feature_maps.float()
+            feature_maps = self.layer_conv1(feature_maps)
+            feature_maps = self.batch_norm2(feature_maps)
+            feature_maps = F.relu(feature_maps, inplace=True)
 
-        ## Convolution layer 2
-        feature_maps = self.layer_conv2(feature_maps)
-        feature_maps = self.batch_norm3(feature_maps)
-        feature_maps = F.dropout(feature_maps, p=0.4, training=self.training)
-        feature_maps = F.relu(feature_maps, inplace=True)
+            ## Convolution layer 2
+            feature_maps = self.layer_conv2(feature_maps)
+            feature_maps = self.batch_norm3(feature_maps)
+            feature_maps = F.relu(feature_maps, inplace=True)
 
-        ## Convoltuion layer 3
-        feature_maps = self.layer_conv3(feature_maps)
-        feature_maps = self.batch_norm4(feature_maps)
-        feature_maps = F.relu(feature_maps, inplace=True)
+            ## Convoltuion layer 3
+            feature_maps = self.layer_conv3(feature_maps + high_resolution_featuremaps)
+            feature_maps = self.batch_norm4(feature_maps)
+            feature_maps = F.relu(feature_maps, inplace=True)
 
-        ## Head prediction
-        output = self.layer_conv4(feature_maps)
+            ## Head prediction
+            output = self.layer_conv4(feature_maps)
         return output # shape (B, 5*(5+num_classes), H/32, W/32) where 5*(5+num_classes) is 5*(bx,by,sqrt(bw),sqrt(bh), 1 confidence) + 5*numclass
 
     def find_best_anchor_shape(
         self,
-        dataset: torch.utils.data.Dataset,
+        data: DataLoader | torch.utils.data.Dataset,
         num_anchors: int = 5,
         max_iterators: int = 100,
+        batch_size: int = 32,
     ) -> torch.Tensor:
-        """Find popular bounding box shapes in GT annotations using K-Means clustering.
+        """Find popular bounding box shapes in GT annotations using K-Means on a letterboxed DataLoader.
 
         Parameters:
         -----------
-        dataset : torch.utils.data.Dataset
-            Dataset whose bounding box dimensions will be clustered.
+        data : DataLoader | torch.utils.data.Dataset
+            DataLoader yielding (imgs, target_padded, mask_gt_boxes) batches, or a Dataset that
+            will be wrapped in a deterministic letterbox DataLoader (augment=False).
         num_anchors : int, default=5
             Number of anchor clusters to generate.
         max_iterators : int, default=100
             Maximum number of K-Means clustering iterations.
+        batch_size : int, default=32
+            Batch size used when wrapping a Dataset into a DataLoader.
 
         Returns:
         --------
         torch.Tensor
             Tensor of shape (num_anchors, 2) containing sorted (width, height) anchor dimensions.
         """
-        data_cluster = dataset[0][1]["boxes"].clone()[:, 2:]
-        for i in range(1, dataset.__len__()):
-            data_cluster = torch.cat([data_cluster, dataset[i][1]["boxes"].clone()[:, 2:]], dim=0)
+        if isinstance(data, DataLoader):
+            dataloader = data
+        else:
+            dataloader = DataLoader(
+                data,
+                batch_size=batch_size,
+                shuffle=False,
+                num_workers=2,
+                collate_fn=partial(collate_fn, augment=False),
+            )
         Kmean_cluster = Kmean(num_anchors=num_anchors, max_iterators=max_iterators)
-        anchor = Kmean_cluster(data_cluster)
+        anchor = Kmean_cluster(dataloader)
         return anchor
 
     def build_target(
@@ -371,14 +389,81 @@ class YOLOv2(nn.Module):
         )
         return imgs, targets, target_scaled
 
+    @torch.no_grad()
+    def _compute_noobj_mask(
+        self,
+        preds_u: torch.Tensor,
+        obj_mask: torch.Tensor,
+        anchors: torch.Tensor,
+        target_scaled: torch.Tensor,
+        mask_gt_boxes: torch.Tensor | None,
+        img_size: int,
+        ignore_threshold: float,
+    ) -> torch.Tensor:
+        """Return boolean mask of background anchors whose max IoU with GT is <= ignore_threshold."""
+        batch_size, grid_h, grid_w, num_anchors, _ = preds_u.shape
+        stride = 32
+        anchors_scaled = anchors.to(device=preds_u.device, dtype=torch.float32) * (img_size / 416.0)
+
+        pred_xy = torch.sigmoid(preds_u[..., :2])
+        pred_wh = torch.exp(preds_u[..., 2:4].clamp(-10.0, 10.0))
+
+        rows = torch.arange(grid_h, device=preds_u.device, dtype=torch.float32).view(1, grid_h, 1, 1)
+        cols = torch.arange(grid_w, device=preds_u.device, dtype=torch.float32).view(1, 1, grid_w, 1)
+        anchor_w = anchors_scaled[:, 0].view(1, 1, 1, num_anchors)
+        anchor_h = anchors_scaled[:, 1].view(1, 1, 1, num_anchors)
+
+        cx = (cols + pred_xy[..., 0]) * stride
+        cy = (rows + pred_xy[..., 1]) * stride
+        bw = pred_wh[..., 0] * anchor_w
+        bh = pred_wh[..., 1] * anchor_h
+
+        pred_boxes = torch.stack(
+            [cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh],
+            dim=-1,
+        ).reshape(batch_size, -1, 4)
+
+        best_ious = torch.zeros(
+            (batch_size, grid_h * grid_w * num_anchors),
+            device=preds_u.device,
+            dtype=torch.float32,
+        )
+        for b in range(batch_size):
+            valid_gt = (target_scaled[b, :, 2] > 0) & (target_scaled[b, :, 3] > 0)
+            if mask_gt_boxes is not None:
+                valid_gt = valid_gt & mask_gt_boxes[b].to(device=preds_u.device, dtype=torch.bool)
+            if not valid_gt.any():
+                continue
+
+            gt_cxcywh = target_scaled[b, valid_gt, :4].to(device=preds_u.device, dtype=torch.float32)
+            gt_boxes = torch.stack(
+                [
+                    gt_cxcywh[:, 0] - 0.5 * gt_cxcywh[:, 2],
+                    gt_cxcywh[:, 1] - 0.5 * gt_cxcywh[:, 3],
+                    gt_cxcywh[:, 0] + 0.5 * gt_cxcywh[:, 2],
+                    gt_cxcywh[:, 1] + 0.5 * gt_cxcywh[:, 3],
+                ],
+                dim=-1,
+            )
+            ious = box_iou(pred_boxes[b], gt_boxes)
+            best_ious[b] = ious.max(dim=1).values
+
+        best_ious = best_ious.view(batch_size, grid_h, grid_w, num_anchors)
+        return (~obj_mask) & (best_ious <= ignore_threshold)
+
     def _compute_loss(
         self,
         preds: torch.Tensor,
         targets: torch.Tensor,
         lamda_coord: float,
         lamda_noobj: float,
+        anchors: torch.Tensor | None = None,
+        target_scaled: torch.Tensor | None = None,
+        mask_gt_boxes: torch.Tensor | None = None,
+        img_size: int = 416,
+        ignore_threshold: float = 0.5,
     ) -> torch.Tensor:
-        """Compute YOLOv1-style MSE loss with sigmoid(xy/conf), exp(wh), and softmax(cls).
+        """Compute YOLOv2 loss with SmoothL1Loss (bbox), BCEWithLogitsLoss (conf), and CrossEntropyLoss (cls).
 
         Parameters:
         -----------
@@ -390,6 +475,16 @@ class YOLOv2(nn.Module):
             Weight multiplier for coordinate error loss component.
         lamda_noobj : float
             Weight multiplier for background / no-object confidence error loss component.
+        anchors : torch.Tensor | None, default=None
+            Base anchor box dimensions of shape (5, 2) at 416x416 scale.
+        target_scaled : torch.Tensor | None, default=None
+            Scaled ground truth boxes of shape (B, M, 5) in [cx, cy, w, h, label].
+        mask_gt_boxes : torch.Tensor | None, default=None
+            Boolean mask of shape (B, M) indicating valid ground truth boxes.
+        img_size : int, default=416
+            Current square image resolution used to scale anchors.
+        ignore_threshold : float, default=0.5
+            IoU threshold above which non-responsible predictions are ignored in no-object loss.
 
         Returns:
         --------
@@ -409,22 +504,43 @@ class YOLOv2(nn.Module):
             .permute(0, 3, 4, 1, 2)
         )
 
-        pred_xy = torch.sigmoid(preds_u[..., :2])
-        pred_wh = preds_u[..., 2:4]
-        pred_conf = torch.sigmoid(preds_u[..., 4])
-        pred_cls = F.softmax(preds_u[..., 5:], dim=-1)
-
+        pred_conf_logits = preds_u[..., 4]
         obj_f = targets_u[..., 4]
-        noobj_f = 1.0 - obj_f
+        obj_mask = obj_f > 0.5
 
-        loss_bbx = (
-            ((pred_xy - targets_u[..., :2]) ** 2).sum(dim=-1) * obj_f
-            + ((pred_wh - torch.log(targets_u[..., 2:4]+1e-6)) ** 2).sum(dim=-1) * obj_f
-        ).sum() / batch_size
-        conf_sq_err = (pred_conf - obj_f) ** 2
-        loss_object = (conf_sq_err * obj_f).sum() / batch_size
-        loss_noobj = (conf_sq_err * noobj_f).sum() / batch_size
-        loss_class = (((pred_cls - targets_u[..., 5:]) ** 2).sum(dim=-1) * obj_f).sum() / batch_size
+        if anchors is not None and target_scaled is not None:
+            noobj_f = self._compute_noobj_mask(
+                preds_u=preds_u,
+                obj_mask=obj_mask,
+                anchors=anchors,
+                target_scaled=target_scaled,
+                mask_gt_boxes=mask_gt_boxes,
+                img_size=img_size,
+                ignore_threshold=ignore_threshold,
+            ).float()
+        else:
+            noobj_f = 1.0 - obj_f
+
+        conf_bce = self.conf_loss_fn(pred_conf_logits, obj_f)
+        loss_object = (conf_bce * obj_f).sum() / batch_size
+        loss_noobj = (conf_bce * noobj_f).sum() / batch_size
+
+        if obj_mask.any():
+            pred_xy = torch.sigmoid(preds_u[..., :2])[obj_mask]
+            target_xy = targets_u[..., :2][obj_mask]
+            pred_wh = preds_u[..., 2:4][obj_mask]
+            target_wh = torch.log(targets_u[..., 2:4][obj_mask].clamp(min=1e-6))
+            loss_bbx = (
+                self.bbox_loss_fn(pred_xy, target_xy)
+                + self.bbox_loss_fn(pred_wh, target_wh)
+            ) / batch_size
+
+            pred_cls_logits = preds_u[..., 5:][obj_mask]
+            target_cls_idx = torch.argmax(targets_u[..., 5:][obj_mask], dim=-1)
+            loss_class = self.cls_loss_fn(pred_cls_logits, target_cls_idx) / batch_size
+        else:
+            loss_bbx = preds_u[..., :4].sum() * 0.0
+            loss_class = preds_u[..., 5:].sum() * 0.0
 
         return lamda_coord * loss_bbx + (loss_object + lamda_noobj * loss_noobj) + loss_class
 
@@ -441,6 +557,7 @@ class YOLOv2(nn.Module):
         use_amp: bool,
         lamda_coord: float,
         lamda_noobj: float,
+        ignore_threshold: float = 0.5,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Prepare batch, run forward pass under AMP, and compute loss.
 
@@ -484,7 +601,17 @@ class YOLOv2(nn.Module):
         )
         with torch.amp.autocast(device_type=device_type, enabled=use_amp):
             preds = self(imgs_resized)
-        loss = self._compute_loss(preds, targets, lamda_coord, lamda_noobj)
+        loss = self._compute_loss(
+            preds,
+            targets,
+            lamda_coord,
+            lamda_noobj,
+            anchors=anchors,
+            target_scaled=target_scaled,
+            mask_gt_boxes=mask_gt_boxes,
+            img_size=img_size,
+            ignore_threshold=ignore_threshold,
+        )
         return loss, preds, target_scaled
 
     def _train_epoch(
@@ -505,6 +632,7 @@ class YOLOv2(nn.Module):
         compute_mAP: bool = True,
         mAP_conf_threshold: float = 0.01,
         mAP_iou_threshold: float = 0.45,
+        ignore_threshold: float = 0.5,
     ) -> tuple[float, int, int, dict[str, float] | None]:
         """Run one training epoch in self.train() mode with AMP, changing size every 10 batches.
 
@@ -565,7 +693,7 @@ class YOLOv2(nn.Module):
 
         pbar = tqdm(train_loader, desc=f"Epoch {epoch}/{total_epochs} [Train]")
         for step, (imgs, target_padded, mask_gt_boxes) in enumerate(pbar, start=1):
-            if global_step > 0 and global_step % 10 == 0:
+            if global_step > 0 and global_step % 16 == 0:
                 idx = int(torch.randint(0, len(multi_scale_sizes), (1,)).item())
                 train_size = multi_scale_sizes[idx]
 
@@ -582,6 +710,7 @@ class YOLOv2(nn.Module):
                 use_amp,
                 lamda_coord,
                 lamda_noobj,
+                ignore_threshold=ignore_threshold,
             )
             self.scaler.scale(loss).backward()
             self.scaler.step(self.optimizer)
@@ -643,6 +772,7 @@ class YOLOv2(nn.Module):
         compute_mAP: bool = True,
         mAP_conf_threshold: float = 0.01,
         mAP_iou_threshold: float = 0.45,
+        ignore_threshold: float = 0.5,
     ) -> tuple[float, dict[str, float] | None]:
         """Run one validation epoch in eval mode, computing validation loss and mAP metrics.
 
@@ -710,6 +840,7 @@ class YOLOv2(nn.Module):
                     use_amp,
                     lamda_coord,
                     lamda_noobj,
+                    ignore_threshold=ignore_threshold,
                 )
                 loss_sum += float(loss.item())
 
@@ -803,7 +934,7 @@ class YOLOv2(nn.Module):
             if hasattr(self, "anchors") and self.anchors is not None:
                 anchors_tensor = self.anchors
             elif hasattr(dataloader.dataset, "__len__") and len(dataloader.dataset) > 0:
-                anchors_tensor = self.find_best_anchor_shape(dataloader.dataset)
+                anchors_tensor = self.find_best_anchor_shape(dataloader)
             else:
                 anchors_tensor = torch.tensor(
                     [
@@ -877,11 +1008,15 @@ class YOLOv2(nn.Module):
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
         lamda_coord: float = 5,
         lamda_noobj: float = 0.5,
+        ignore_threshold: float = 0.5,
         compute_train_mAP: bool = True,
         compute_val_mAP: bool = True,
-        eval_mAP_interval: int = 1,
-        mAP_conf_threshold: float = 0.01,
+        eval_mAP_interval: int = 5,
+        mAP_conf_threshold: float = 0.05,
         mAP_iou_threshold: float = 0.45,
+        save_best_path: str | Path | None = "model_weight.pth",
+        best_metric: str = "mAP_50",
+        restore_best_weights: bool = True,
     ) -> dict[str, list[float]]:
         """Train YOLOv2 with AMP, multi-scale resizing, and automatic mAP evaluation on train/val sets.
 
@@ -913,6 +1048,13 @@ class YOLOv2(nn.Module):
             Object confidence threshold for decoding predictions during mAP calculation.
         mAP_iou_threshold : float, default=0.45
             IoU threshold for NMS decoding during mAP calculation.
+        save_best_path : str | Path | None, default='model_weight.pth'
+            File path to save the best model state_dict when validation mAP reaches a new maximum.
+            Set to None to disable saving to disk.
+        best_metric : str, default='mAP_50'
+            Validation mAP metric key used to select the best checkpoint ('mAP_50', 'mAP', or 'mAP_75').
+        restore_best_weights : bool, default=True
+            Whether to restore the best validation checkpoint weights onto the model after training.
 
         Returns:
         --------
@@ -923,6 +1065,12 @@ class YOLOv2(nn.Module):
                 - 'train_mAP', 'train_mAP_50', 'train_mAP_75': list of floats (if compute_train_mAP=True)
                 - 'val_mAP', 'val_mAP_50', 'val_mAP_75': list of floats (if compute_val_mAP=True)
         """
+        valid_metrics = {"mAP", "mAP_50", "mAP_75"}
+        if best_metric not in valid_metrics:
+            raise ValueError(f"best_metric must be one of {sorted(valid_metrics)}, got '{best_metric}'")
+        if not (0.0 < ignore_threshold <= 1.0):
+            raise ValueError(f"ignore_threshold must be in (0.0, 1.0], got {ignore_threshold}")
+
         device_obj = torch.device(device)
         device_type = device_obj.type
         use_amp = device_type == "cuda"
@@ -950,7 +1098,7 @@ class YOLOv2(nn.Module):
             )
 
         head_modules = [
-            self.batch_norm1,
+            self.passthrough_layer,
             self.batch_norm2,
             self.batch_norm3,
             self.batch_norm4,
@@ -961,11 +1109,11 @@ class YOLOv2(nn.Module):
         ]
         self.optimizer = torch.optim.Adam(
             [
-                {"params": self.backbone.parameters(), "lr": lr / 10, "weight_decay": 0.0005},
-                *({"params": module.parameters(), "lr": lr, "weight_decay": 0.0005} for module in head_modules),
+                {"params": self.backbone.parameters(), "lr": lr / 10, "weight_decay": 0.00005},
+                *({"params": module.parameters(), "lr": lr, "weight_decay": 0.00005} for module in head_modules),
             ]
         )
-        self.scheduler = torch.optim.lr_scheduler.StepLR(optimizer=self.optimizer, gamma=0.1, step_size=10)
+        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer=self.optimizer, T_max=N_epochs)
         self.scaler = GradScaler(device=device_type, enabled=use_amp)
 
         multi_scale_sizes = [320, 352, 384, 416, 448, 480, 512, 544, 576, 608, 640, 672]
@@ -982,6 +1130,10 @@ class YOLOv2(nn.Module):
             "val_mAP_50": [],
             "val_mAP_75": [],
         }
+
+        best_val_mAP = float("-inf")
+        best_epoch = -1
+        best_state_dict: dict[str, torch.Tensor] | None = None
 
         for epoch in range(1, N_epochs + 1):
             run_train_mAP = compute_train_mAP and (epoch % eval_mAP_interval == 0)
@@ -1004,6 +1156,7 @@ class YOLOv2(nn.Module):
                 compute_mAP=run_train_mAP,
                 mAP_conf_threshold=mAP_conf_threshold,
                 mAP_iou_threshold=mAP_iou_threshold,
+                ignore_threshold=ignore_threshold,
             )
             self.scheduler.step()
 
@@ -1033,6 +1186,7 @@ class YOLOv2(nn.Module):
                     compute_mAP=run_val_mAP,
                     mAP_conf_threshold=mAP_conf_threshold,
                     mAP_iou_threshold=mAP_iou_threshold,
+                    ignore_threshold=ignore_threshold,
                 )
                 history["val_loss"].append(avg_val_loss)
                 log_parts.append(f"val_loss: {avg_val_loss:.4f}")
@@ -1042,7 +1196,24 @@ class YOLOv2(nn.Module):
                     history["val_mAP_75"].append(val_metrics["mAP_75"])
                     log_parts.append(f"val_mAP_50: {val_metrics['mAP_50']:.4f}")
 
+                    current_mAP = val_metrics[best_metric]
+                    if current_mAP > best_val_mAP:
+                        best_val_mAP = current_mAP
+                        best_epoch = epoch
+                        best_state_dict = {
+                            k: v.detach().cpu().clone() for k, v in self.state_dict().items()
+                        }
+                        if save_best_path is not None:
+                            save_path = Path(save_best_path)
+                            save_path.parent.mkdir(parents=True, exist_ok=True)
+                            torch.save(best_state_dict, str(save_path))
+                            log_parts.append(f"saved best {best_metric}: {best_val_mAP:.4f}")
+
             print(" - ".join(log_parts))
+
+        if restore_best_weights and best_state_dict is not None:
+            self.load_state_dict({k: v.to(device_obj) for k, v in best_state_dict.items()})
+            print(f"Restored best model weights from epoch {best_epoch} ({best_metric}={best_val_mAP:.4f})")
 
         return history
 

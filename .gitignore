@@ -220,8 +220,8 @@ __marimo__/
 .streamlit/secrets.toml
 
 # Data
-data/train
-data/val
+data/voc2007
+data/voc2012
 # model weight
 node_modules/
 *.pth
