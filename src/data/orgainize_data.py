@@ -39,16 +39,15 @@ class VOCdataset(Dataset):
     def __init__(
         self,
         data_dir: str | None = None,
-        image_set: str = "train",
+        image_set: str = "trainval",
         year: str = "all",
         class2idx: dict[str, int] | None = None,
     ) -> None:
-        if image_set == 'train':
-            data_dir_07 = data_dir/'voc2007'/'train'
-            data_dir_12 = data_dir/'voc2012'/'train'
-        elif image_set == 'val':
-            data_dir_07 = data_dir/'voc2007'/'val'
-            data_dir_12 = data_dir/'voc2012'/'val'
+        if image_set == 'trainval':
+            data_dir_07 = data_dir/'voc2007'/'trainval'
+            data_dir_12 = data_dir/'voc2012'/'trainval'
+        elif image_set == 'test':
+            data_dir_07 = data_dir/'voc2007'/'test'
         if year =='all':
             voc2012 = VOCDetection(root=str(data_dir_12),year='2012',image_set=image_set,download=True)
             voc2007 = VOCDetection(root=str(data_dir_07),year='2007',image_set=image_set,download=True)
@@ -109,7 +108,7 @@ def build_transforms(augment: bool, size = 416):
     aug = []
     if augment:
         aug = [
-            A.Rotate(angle_range=(-30, 30), p = 0.3),
+            A.Rotate(angle_range=(-10, 10), p = 0.3),
             A.HorizontalFlip(p=0.5),
             A.ColorJitter(p = 0.3, brightness_range=(0.8,1.2), contrast_range=(0.8,1.2), saturation_range=(0.8,1.2), hue_range=(-0.1,0.1)),
             A.GaussNoise(per_channel=True, p=0.3),
