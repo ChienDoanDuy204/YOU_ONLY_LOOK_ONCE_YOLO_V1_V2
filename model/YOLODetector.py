@@ -61,7 +61,7 @@ class YOLOv2(nn.Module):
         self.batch_norm2 = nn.BatchNorm2d(
             num_features=1024,
             eps=1e-03,
-            momentum=0.1,
+            momentum=0.01,
             affine=True,
             track_running_stats=True,
         )
@@ -76,7 +76,7 @@ class YOLOv2(nn.Module):
         self.batch_norm3 = nn.BatchNorm2d(
             num_features=1024,
             eps=1e-03,
-            momentum=0.1,
+            momentum=0.01,
             affine=True,
             track_running_stats=True,
         )
@@ -91,7 +91,7 @@ class YOLOv2(nn.Module):
         self.batch_norm4 = nn.BatchNorm2d(
             num_features=1024,
             eps=1e-03,
-            momentum=0.1,
+            momentum=0.01,
             affine=True,
             track_running_stats=True,
         )
@@ -1077,6 +1077,7 @@ class YOLOv2(nn.Module):
         self.to(device_obj, non_blocking=True)
 
         anchors = self.find_best_anchor_shape(dataset).to(device=device_obj, dtype=torch.float32)
+        self.register_buffer("anchors", anchors)
         pin_memory = device_type == "cuda"
         trainLoader = DataLoader(
             dataset,
@@ -1116,7 +1117,7 @@ class YOLOv2(nn.Module):
         self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer=self.optimizer, T_max=N_epochs)
         self.scaler = GradScaler(device=device_type, enabled=use_amp)
 
-        multi_scale_sizes = [320, 352, 384, 416, 448, 480, 512, 544, 576, 608, 640, 672]
+        multi_scale_sizes = [320, 352, 384, 416, 448, 480, 512, 544, 576, 608, 640]
         train_size = 320
         global_step = 0
 
