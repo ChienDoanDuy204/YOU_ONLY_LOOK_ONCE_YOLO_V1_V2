@@ -58,6 +58,13 @@ class YOLOv2(nn.Module):
             padding=1,
             bias=True
         )
+        self.batch_norm1 = nn.BatchNorm2d(
+            num_features=1024,
+            eps=1e-03,
+            momentum=0.01,
+            affine=True,
+            track_running_stats=True,
+        )
         self.batch_norm2 = nn.BatchNorm2d(
             num_features=1024,
             eps=1e-03,
@@ -123,6 +130,7 @@ class YOLOv2(nn.Module):
 
         ## Convolution layer 1
         with torch.amp.autocast(device_type='cuda', enabled=False):
+            high_resolution_featuremaps = self.batch_norm1(high_resolution_featuremaps)
             feature_maps = feature_maps.float()
             feature_maps = self.layer_conv1(feature_maps)
             feature_maps = self.batch_norm2(feature_maps)
@@ -1100,6 +1108,7 @@ class YOLOv2(nn.Module):
 
         head_modules = [
             self.passthrough_layer,
+            self.batch_norm1,
             self.batch_norm2,
             self.batch_norm3,
             self.batch_norm4,
