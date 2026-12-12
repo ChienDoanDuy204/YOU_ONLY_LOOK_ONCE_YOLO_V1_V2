@@ -1,0 +1,22 @@
+# Web API & Server
+fastapi==0.162.5
+uvicorn[standard]==0.54.0
+python-multipart==0.0.33
+pydantic==2.14.3
+websockets==17.4
+
+# Deep Learning & Model
+torch==2.11.0
+torchvision==0.26.0
+timm==1.0.31
+
+# Image Processing & Augmentation
+pillow==13.0.0
+numpy==2.4.6
+albumentationsx==2.6.6
+opencv-python==5.1.0.95
+
+# Evaluation & Utilities
+tqdm==4.70.1
+torchmetrics==1.9.0
+pycocotools==2.0.11

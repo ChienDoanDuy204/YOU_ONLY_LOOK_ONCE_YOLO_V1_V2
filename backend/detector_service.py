@@ -56,6 +56,8 @@ class YOLODetectorService:
 
         checkpoint = torch.load(weight_path, map_location=self.device, weights_only=True)
         state_dict = checkpoint.get("state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
+        if "anchors" in state_dict:
+            self.anchors = state_dict.pop("anchors").to(self.device, dtype=torch.float32)
         self.model.load_state_dict(state_dict)
         self.model.to(self.device)
         self.model.eval()

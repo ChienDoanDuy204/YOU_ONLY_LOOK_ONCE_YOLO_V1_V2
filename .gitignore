@@ -225,3 +225,6 @@ data/voc2012
 # model weight
 node_modules/
 *.pth
+
+# frontend
+.next/
